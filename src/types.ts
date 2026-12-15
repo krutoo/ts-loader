@@ -1,9 +1,10 @@
-import type { ParsedCommandLine } from 'typescript';
+import type { ParsedCommandLine } from 'typescript/async';
 
 export interface LoaderConfig {
   configPath?: string;
   configParsed?: Pick<ParsedCommandLine, 'fileNames' | 'options'>;
   tsLoader: {
+    typescriptPkg: string;
     skipCheck: boolean;
   };
 }
@@ -12,16 +13,7 @@ export interface InitializeHookData {
   port: string;
 }
 
-export interface ResolveActionPayload {
-  specifier: string;
-  parentUrl?: string;
-}
-
-export interface TranspileActionPayload {
-  fileUrl: string;
-}
-
 export interface Api {
-  resolve(payload: ResolveActionPayload): Promise<string | null>;
-  transpile(payload: TranspileActionPayload): Promise<string | null>;
+  resolve(specifier: string, parentUrl?: string): Promise<string | null>;
+  transpile(fileUrl: string): Promise<string | ArrayBuffer | null>;
 }

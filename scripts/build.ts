@@ -1,22 +1,18 @@
 /**
  * This script will build package.
  */
-import { exec } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { promisify } from 'node:util';
-
-const execAsync = promisify(exec);
+import { removeHelpers } from './remove-helpers.ts';
+import { $ } from './utils.ts';
 
 // clean dist folder
 await fs.rm('./dist', { recursive: true, force: true });
 
-// compile esm files
-await execAsync('npx tsc -p tsconfig.build.json');
+// build
+await $('npx tsc -p tsconfig.build.json');
 
-// resolve paths
-await execAsync('tsc-alias -p tsconfig.build.json');
+// remove helpers
+removeHelpers('./dist');
 
 // format (for reduce package size by replacing indent from 4 to 2)
-await execAsync(
-  'npx prettier "dist/**/*.js" --write --log-level=silent --ignore-path=./.nonexistent',
-);
+await $('npx prettier "dist/**/*.js" -w --log-level=error --ignore-path=./.nonexistent');

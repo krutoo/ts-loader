@@ -2,17 +2,21 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
 import path from 'node:path';
+import querystring, { type ParsedUrlQuery } from 'node:querystring';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { CACHE_DIR } from './constants.ts';
-import { getTypeScript } from './deps.ts';
-import { FileCache } from './shared/file-cache.ts';
+import { MemoryCache } from './shared/cache.ts';
 import { once } from './shared/once.ts';
 import type { LoaderConfig } from './types.ts';
+import { TypeScriptAPI } from './typescript.ts';
 
 interface HandlerContext {
   req: IncomingMessage;
   res: ServerResponse;
-  url: URL;
+  params: ParsedUrlQuery;
+}
+
+interface Handler {
+  (ctx: HandlerContext): Promise<void> | void;
 }
 
 const isSourceMapsEnabled = once((): boolean => {
@@ -38,165 +42,158 @@ async function getFileHashSalt(filename: string) {
   return `${filename}-${mtimeMs}-${size}`;
 }
 
-export function createHttpServer(config: LoaderConfig): Server {
-  const getResolutionCache = once(async () => {
-    const ts = await getTypeScript();
+function getParam(params: ParsedUrlQuery, name: string): string | undefined {
+  const value = params[name];
 
-    return ts.createModuleResolutionCache(process.cwd(), s => s, config.configParsed?.options);
+  if (!value) {
+    return value;
+  }
+
+  return typeof value === 'string' ? value : value[0];
+}
+
+export function createHttpServer(config: LoaderConfig): Server {
+  const api = new TypeScriptAPI({
+    pkg: config.tsLoader.typescriptPkg,
   });
 
   const getConfigFileHashSalt = once(() => {
     return getFileHashSalt(config.configPath ?? '');
   });
 
-  const getFileCache = once(() => {
-    return new FileCache({
-      cacheDir: path.join(process.cwd(), CACHE_DIR, 'transpiled'),
-      async hashFile(filename) {
-        // ВАЖНО: учитываем и сам файл, и файл tsconfig.json и process.sourceMapsEnabled
-        const hash = createHash('md5')
-          .update(await getConfigFileHashSalt())
-          .update(await getFileHashSalt(filename))
-          .update(`sourceMapsEnabled = ${isSourceMapsEnabled()}`);
+  const cacheKeys = {
+    async fromFilename(filename: string) {
+      // ВАЖНО: учитываем и сам файл, и tsconfig.json и process.sourceMapsEnabled
+      const hash = createHash('md5')
+        .update(await getConfigFileHashSalt())
+        .update(await getFileHashSalt(filename))
+        .update(`sourceMapsEnabled = ${isSourceMapsEnabled()}`);
 
-        return hash.digest('hex');
-      },
-    });
-  });
+      return hash.digest('hex');
+    },
+  };
+  const cache = new MemoryCache<Buffer<ArrayBuffer>>();
 
-  const handleResolve = async ({ res, url }: HandlerContext) => {
-    const specifier = url.searchParams.get('specifier');
-    const parent = url.searchParams.get('parentUrl');
+  const handleResolve: Handler = async ({ res, params }) => {
+    const specifier = getParam(params, 'specifier');
+    const parent = getParam(params, 'parentUrl');
 
     if (!specifier) {
-      res.writeHead(422, 'Invalid payload', { 'content-type': 'text/plain' });
-      res.end('Invalid payload');
+      res.writeHead(422, { 'content-type': 'text/plain' });
+      res.end();
       return;
     }
 
-    const ts = await getTypeScript();
-    const resolutionCache = await getResolutionCache();
     const containingFile = parent
       ? fileURLToPath(parent)
       : path.join(process.cwd(), 'nonexistent.ts');
 
-    const { resolvedModule } = ts.resolveModuleName(
-      specifier,
-      containingFile,
-      config.configParsed?.options ?? {},
-      ts.sys,
-      resolutionCache,
-    );
+    const { resolvedModule } = await api.resolveModuleName(specifier, containingFile, {
+      configParsed: config.configParsed,
+    });
 
     if (!resolvedModule || resolvedModule.isExternalLibraryImport) {
-      res.writeHead(404, 'Not found', { 'content-type': 'text/plain' });
-      res.end('Not found');
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end();
       return;
     }
 
-    res.writeHead(200, 'Success', { 'content-type': 'text/plain' });
+    res.writeHead(200, { 'content-type': 'text/plain' });
     res.end(pathToFileURL(resolvedModule.resolvedFileName).href);
   };
 
-  const handleTranspile = async ({ res, url }: HandlerContext) => {
-    const fileUrl = url.searchParams.get('fileUrl');
+  const handleTranspile: Handler = async ({ res, params }) => {
+    const fileUrl = getParam(params, 'fileUrl');
 
     if (!fileUrl) {
-      res.writeHead(422, 'Invalid payload', { 'content-type': 'text/plain' });
-      res.end('Invalid payload');
+      res.writeHead(422, { 'content-type': 'text/plain' });
+      res.end();
       return;
     }
 
-    const fileCache = getFileCache();
-    const fileName = fileURLToPath(fileUrl);
-    const cachePath = await fileCache.getItemPath(fileName);
+    const filename = fileURLToPath(fileUrl);
+    const cacheKey = await cacheKeys.fromFilename(filename);
+    const cacheItem = cache.getItem(cacheKey);
 
     // проверяем наличие в кэше
-    if (fileCache.hasItem(cachePath)) {
-      res.writeHead(200, 'Found', { 'content-type': 'text/plain' });
-      res.end(cachePath);
+    if (cacheItem) {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': cacheItem.length,
+      });
+      res.end(cacheItem);
       return;
     }
 
     // если в кэше нет — читаем
-    const source = await fs.readFile(fileName, 'utf-8');
+    const source = await fs.readFile(filename, 'utf-8');
 
     // компилируем
-    const ts = await getTypeScript();
-    const output = ts.transpileModule(source, {
-      fileName,
-      compilerOptions: {
-        ...config.configParsed?.options,
-
-        // ВАЖНО: для корректного замера покрытия (например средствами v8)
-        ...(isSourceMapsEnabled() && {
-          sourceMap: true,
-          inlineSources: true,
-          inlineSourceMap: false,
-        }),
-
-        // @todo надо ли ставить CommonJS если у fileName расширение .cts?
-        module: ts.ModuleKind.ESNext,
-      },
-      reportDiagnostics: false,
+    const { resultText } = await api.transpileModule(filename, source, {
+      configParsed: config.configParsed,
+      sourceMaps: isSourceMapsEnabled(),
     });
 
-    let resultText = output.outputText.replace(/\/\/# sourceMappingURL=.+$/, '');
-
-    // если есть sourcemap - докидываем его прямо в файл в виде base64
-    // это нужно тк отдельные файлы карт кода не создаются
-    if (isSourceMapsEnabled() && output.sourceMapText) {
-      const sourcemap = JSON.parse(output.sourceMapText);
-
-      sourcemap.sources = [fileName];
-
-      const base64Map = Buffer.from(JSON.stringify(sourcemap)).toString('base64');
-      const sourceMappingURL = `//# sourceMappingURL=data:application/json;charset=utf-8;base64,${base64Map}`;
-
-      resultText = `${resultText}\n${sourceMappingURL}`;
-    }
-
     // сохраняем в кэш
-    await fileCache.setItem(cachePath, resultText);
+    const fileBuffer = Buffer.from(resultText, 'utf-8');
 
-    res.writeHead(200, 'Created', { 'content-type': 'text/plain' });
-    res.end(cachePath);
+    cache.setItem(cacheKey, fileBuffer);
+
+    res.writeHead(201, {
+      'content-type': 'application/octet-stream',
+      'content-length': fileBuffer.length,
+    });
+    res.end(fileBuffer);
   };
 
-  const routes = [
-    {
-      match: (ctx: HandlerContext) => ctx.req.method === 'GET' && ctx.url.pathname === '/resolve',
-      handle: handleResolve,
-    },
-    {
-      match: (ctx: HandlerContext) => ctx.req.method === 'GET' && ctx.url.pathname === '/transpile',
-      handle: handleTranspile,
-    },
-  ];
+  const routes: Record<string, Handler | undefined> = {
+    '/resolve': handleResolve,
+    '/transpile': handleTranspile,
+  };
 
   const server = createServer(async (req, res) => {
     try {
-      const ctx: HandlerContext = {
-        req,
-        res,
-        url: new URL(req.url!, 'http://localhost:3000'),
-      };
+      let pathname: string;
+      let params: ParsedUrlQuery;
 
-      for (const route of routes) {
-        if (route.match(ctx)) {
-          await route.handle(ctx);
-          break;
+      if (req.url) {
+        const qIndex = req.url.indexOf('?');
+
+        if (qIndex !== -1) {
+          pathname = req.url.slice(0, qIndex);
+          params = querystring.parse(req.url.slice(qIndex + 1));
+        } else {
+          pathname = req.url;
+          params = {};
         }
+      } else {
+        pathname = '';
+        params = {};
+      }
+
+      const route = routes[pathname];
+
+      if (route) {
+        await route({
+          req,
+          res,
+          params,
+        });
       }
 
       if (!res.writableEnded) {
-        res.writeHead(404, 'Not found', { 'content-type': 'text/plain' });
-        res.end('Not found');
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end();
       }
     } catch (error) {
-      res.writeHead(500, 'Internal error', { 'content-type': 'text/plain' });
+      res.writeHead(500, { 'content-type': 'text/plain' });
       res.end(String(error));
     }
+  });
+
+  server.once('close', async () => {
+    await api.dispose();
+    process.exit();
   });
 
   return server;
