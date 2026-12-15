@@ -6,6 +6,7 @@
     "module": "NodeNext",
     "types": ["node"],
     "strict": true,
+    "lib": ["ESNext.Disposable"],
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,

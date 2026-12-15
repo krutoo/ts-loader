@@ -1,24 +1,33 @@
 import { register } from 'node:module';
-import { spawnServerProcess } from './server-spawn.ts';
 import type { InitializeHookData } from './types.ts';
-import { defineLoaderConfig, performTypeCheck } from './utils.ts';
-
-const sessionId = process.env.TS_LOADER_SESSION_ID || `id${Date.now()}`;
-const config = await defineLoaderConfig(sessionId);
 
 // главный процесс отвечает за typecheck и запуск сервера
 if (!process.env.TS_LOADER_SESSION_ID) {
+  const sessionId = process.env.TS_LOADER_SESSION_ID || `id${Date.now()}`;
+
   process.env.TS_LOADER_SESSION_ID = sessionId;
 
+  const { TypeScriptAPI } = await import('./typescript.ts');
+  const { defineLoaderConfig } = await import('./utils.ts');
+  const { spawnServer } = await import('./server-spawn.ts');
+
+  const config = await defineLoaderConfig(sessionId);
+
   if (config.configPath && config.configParsed && !config.tsLoader.skipCheck) {
-    const checking = await performTypeCheck(config.configParsed);
+    const api = new TypeScriptAPI({
+      pkg: config.tsLoader.typescriptPkg,
+    });
+
+    const checking = await api.performTypeCheck(config.configParsed);
+
+    await api.dispose();
 
     if (!checking.ok) {
       process.exit(1);
     }
   }
 
-  const serverInfo = await spawnServerProcess(config);
+  const serverInfo = await spawnServer();
 
   process.env.TS_LOADER_PORT = serverInfo.port;
 }

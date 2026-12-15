@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CACHE_DIR } from './constants.ts';
-import { getTypeScript } from './deps.ts';
 import type { LoaderConfig } from './types.ts';
+import { TypeScriptAPI } from './typescript.ts';
 
 export async function defineLoaderConfig(sessionId: string): Promise<LoaderConfig> {
   let config: LoaderConfig;
@@ -13,46 +13,43 @@ export async function defineLoaderConfig(sessionId: string): Promise<LoaderConfi
   if (fs.existsSync(cachePath)) {
     config = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
   } else {
-    // ищем файл конфига
-    const ts = await getTypeScript();
-    const configPath = ts.findConfigFile(process.cwd(), ts.sys.fileExists);
+    const loaderCfg = parseLoaderConfigFile();
+    const tsconfigPath = TypeScriptAPI.findConfigFile(process.cwd());
 
-    if (!configPath) {
+    if (!tsconfigPath) {
       return {
         tsLoader: {
-          skipCheck: false,
+          typescriptPkg: loaderCfg.typescriptPkg ?? 'typescript',
+          skipCheck: loaderCfg.skipCheck ?? false,
         },
       };
     }
 
     // читаем файл конфига
-    const { config: rawConfig, error } = ts.readConfigFile(configPath, ts.sys.readFile);
+    const api = new TypeScriptAPI({
+      pkg: loaderCfg.typescriptPkg ?? 'typescript',
+    });
+    const { rawConfig, parsed, errors } = await api.parseConfigFile(tsconfigPath);
+    const cfgProp = (rawConfig as any)['ts-loader'] as Partial<LoaderConfig['tsLoader']>;
 
-    if (error) {
-      // @todo возвращать из функции а не логировать и завершать процесс
-      console.error(error.messageText);
-      process.exit(1);
-    }
+    await api.dispose();
 
-    // парсим файл конфига
-    const parsed = ts.parseJsonConfigFileContent(rawConfig, ts.sys, path.dirname(configPath));
-
-    if (parsed.errors.length > 0) {
-      // @todo возвращать из функции а не логировать и завершать процесс
-      for (const error of parsed.errors) {
-        console.error(error.messageText);
+    if (!parsed || errors) {
+      for (const error of errors ?? []) {
+        console.error(error.messageChain);
       }
       process.exit(1);
     }
 
     config = {
-      configPath,
+      configPath: tsconfigPath,
       configParsed: {
         fileNames: parsed.fileNames,
         options: parsed.options,
       },
       tsLoader: {
-        skipCheck: rawConfig?.['ts-loader']?.skipCheck ?? false,
+        typescriptPkg: loaderCfg.typescriptPkg ?? cfgProp?.typescriptPkg ?? 'typescript',
+        skipCheck: loaderCfg.skipCheck ?? cfgProp?.skipCheck ?? false,
       },
     };
 
@@ -71,32 +68,23 @@ export async function defineLoaderConfig(sessionId: string): Promise<LoaderConfi
   return config;
 }
 
-export async function performTypeCheck(
-  config: NonNullable<LoaderConfig['configParsed']>,
-): Promise<{ ok: boolean }> {
-  const ts = await getTypeScript();
-  const program = ts.createProgram(config.fileNames, config.options);
+function parseLoaderConfigFile() {
+  const pathname = path.join(process.cwd(), 'ts-loader.config.json');
 
-  // ВАЖНО: вместо program.emit() просто собираем ошибки
-  const diagnostics = [
-    //
-    ...program.getConfigFileParsingDiagnostics(),
-    ...program.getOptionsDiagnostics(),
-    ...ts.getPreEmitDiagnostics(program),
-  ];
+  let config: Partial<LoaderConfig['tsLoader']> = {};
 
-  if (config.options.declaration) {
-    diagnostics.push(...program.getDeclarationDiagnostics());
+  if (fs.existsSync(pathname)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(pathname, 'utf8'));
+
+      config = {
+        typescriptPkg: raw?.typescriptPkg,
+        skipCheck: raw?.skipCheck,
+      };
+    } catch {
+      // noop
+    }
   }
 
-  if (diagnostics.length > 0) {
-    const host = ts.createCompilerHost(config.options);
-
-    // @todo возвращать из функции а не логировать
-    ts.sys.write(ts.formatDiagnosticsWithColorAndContext(diagnostics, host));
-
-    return { ok: false };
-  }
-
-  return { ok: true };
+  return config;
 }
